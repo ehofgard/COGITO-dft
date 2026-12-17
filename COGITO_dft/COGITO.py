@@ -1630,6 +1630,28 @@ class COGITO(object):
         rot_z = np.array([[np.cos(alpha), -np.sin(alpha), 0], [np.sin(alpha), np.cos(alpha), 0], [0, 0, 1]])
         rot_y = np.array([[np.cos(beta), 0, np.sin(beta)], [0, 1, 0], [-np.sin(beta), 0, np.cos(beta)]])
         return rot_z @ rot_y
+
+    def get_spin_rotation(self, cart_rot):
+        """
+        SU(2) matrix acting on the (up, down) spinor components for a cartesian symmetry operation.
+        Spin is an axial vector, so improper operations use det(R)*R.
+
+        Args:
+            cart_rot (3x3 array): The rotation part of the symmetry operation in cartesian coordinates.
+
+        Returns:
+            array: 2x2 complex matrix U with U[new spin, old spin].
+        """
+        from scipy.spatial.transform import Rotation
+        proper = np.linalg.det(cart_rot) * np.array(cart_rot)
+        rot_s = self.get_saxis_rotation()
+        rot_spin = rot_s.T @ proper @ rot_s
+        rotvec = Rotation.from_matrix(rot_spin).as_rotvec() # angle * axis
+        angle = np.linalg.norm(rotvec)
+        axis = rotvec / angle if angle > 0.000000001 else np.array([0., 0., 1.])
+        pauli = np.array([[[0, 1], [1, 0]], [[0, -1j], [1j, 0]], [[1, 0], [0, -1]]])
+        return np.cos(angle/2) * np.eye(2) - 1j * np.sin(angle/2) * np.einsum("i,ijk->jk", axis, pauli)
+
     
     def get_local_environment(self):
         """
@@ -6057,7 +6079,10 @@ class COGITO(object):
         ## -- 1 -- ##
         reduc_kpts, is_opposite, symopt_ind, reduc_toir, kpt_shifts, cart_operations, operations = self.find_irred_to_red()
         num_reduc = len(reduc_toir)
-
+        if self.noncollinear: # spinors also need the spin rotation of each symmetry operation
+            if is_opposite.any(): # VASP does not use time symmetry to reduce noncollinear kpoint grids
+                raise NotImplementedError("Spinor unfolding with time reversal symmetry is not implemented yet.")
+            spin_rots = [self.get_spin_rotation(opt[:3,:3]) for opt in cart_operations]
         ## -- 2 -- ##
         # get irreducible kpts and their weights
         irrec_kpts_count = self.kpt_weights
@@ -6140,6 +6165,9 @@ class COGITO(object):
             #if (kpt_shifts[kpt] !=0).any():
                 #print("shift here!",kpt_shifts[kpt])
             ir_coeffs = ireigvecs[reduc_toir[kpt]].T#np.around(,decimals=14) #[orb,band]
+            if self.noncollinear: # [orb, up bands + down bands]
+                num_bnds = ir_coeffs.shape[1]
+                ir_coeffs = np.concatenate([ir_coeffs[:self.num_orbs], ir_coeffs[self.num_orbs:]], axis=1)
             if np.isnan(ir_coeffs.flatten()).any():
                 print(kpt,sym_opt,prim_opt,reduc_kpts[kpt])
                 print(reduc_toir[kpt],irrec_kpts[reduc_toir[kpt]])
@@ -6349,6 +6377,12 @@ class COGITO(object):
             phase_shift = np.exp(-2j*np.pi*np.dot(kpt_shifts[kpt],(self.orbpos).T))
             #print("phase shift:",phase_shift)
             red_coeff = (red_coeff.T*phase_shift).T
+            if self.noncollinear:
+                spin_rot = spin_rots[symopt_ind[kpt]]
+                up_coeff, down_coeff = red_coeff[:, :num_bnds], red_coeff[:, num_bnds:]
+                red_coeff = np.concatenate([spin_rot[0,0]*up_coeff + spin_rot[0,1]*down_coeff,
+                                            spin_rot[1,0]*up_coeff + spin_rot[1,1]*down_coeff], axis=0)
+
             # now try to include what abinit does for paw coeff
             kpt1= irrec_kpts[reduc_toir[kpt]]
             k2 = reduc_kpts[kpt]
@@ -6382,7 +6416,10 @@ class COGITO(object):
             prim_opt = prim_opt.T #np.linalg.inv(operations[symopt_ind[kpt]][:3,:3]).T # symrec
             prim_shift = operations[symopt_ind[kpt]][:3,3]
             phase = np.exp(2j*np.pi*np.dot(og_gpnts, prim_shift))#k2[None,:]+og_gpnts
-            Gcoeff1 = phase[None,:]*Gcoeff1
+            if self.noncollinear: # [band, spinor, gpoint], same plane wave phase for both components
+                Gcoeff1 = phase[None,None,:]*Gcoeff1.reshape(len(Gcoeff1), 2, len(og_gpnts))
+            else:
+                Gcoeff1 = phase[None,:]*Gcoeff1
             
             
             # generate from irred gpnts
@@ -6415,7 +6452,10 @@ class COGITO(object):
                 print(is_opposite[kpt])
             #old_Cnkg = np.array(old_recip_WFs[reduc_toir[kpt]])  # [band,gpoint]
             #new_Cnkg = old_Cnkg[:,ind] * np.exp(-2j*np.pi* np.dot(gpnts, shift))
-            new_Cnkg = Gcoeff1[:,ind]
+            if self.noncollinear: # reorder gpoints of each component, rotate the spin, and stack again as [band, up + down gpoints]
+                new_Cnkg = np.einsum("st,btg->bsg", spin_rots[symopt_ind[kpt]], Gcoeff1[:,:,ind]).reshape(len(Gcoeff1), -1)
+            else:
+                new_Cnkg = Gcoeff1[:,ind]
             # also include time symmetry
             if is_opposite[kpt]:
                 if self.verbose > 1:
