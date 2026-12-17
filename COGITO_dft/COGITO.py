@@ -19,6 +19,7 @@ from functools import partial
 import plotly.graph_objects as go
 import itertools
 import psutil
+from contextlib import contextmanager
 
 dist_version = "0.3.15"
 
@@ -67,7 +68,11 @@ class COGITO(object):
         self.spin = spin
         # noncollinear flag
         self.noncollinear = False
+        self.lsorbit = False
         self.nspinor = 1
+        self.saxis = np.array([0.,0.,1.]) # spinor quantization axis
+        self.atom_magmom_vecs = None # [atom,(mx,my,mz)] in the spinor frame
+        self.magnetic_atoms = None # [atom] bool, set by set_spin_frames (option B); None means option A
 
         if readmode == False:
             if not POSexists:
@@ -308,6 +313,10 @@ class COGITO(object):
                 self.wavecar = Wavecar(file, vasp_type="ncl")
             else:
                 self.wavecar = Wavecar(file)
+            if self.wavecar.vasp_type == "ncl" and not self.noncollinear: # in case there is no vasprun
+                print("WARNING: WAVECAR is noncollinear but vasprun did not say so")
+                self.noncollinear = True
+                self.nspinor = 2
             self.kpoints = np.around(np.array(self.wavecar.kpoints),decimals=14)
             self.max_band = self.wavecar.nb
             #print("original max band:",self.max_band)
@@ -423,10 +432,16 @@ class COGITO(object):
             new_model = COGITO("silicon/")
             new_model.generate_TBmodel(plot_orbs=True)
         """
-        
+
         import time
 
         start_time = time.time()
+        if self.noncollinear and not wannier_fit: # converge_orbs_recip is not spinor aware
+            raise NotImplementedError("Noncollinear runs need wannier_fit=True.")
+        if self.noncollinear and run_nrmse_test:
+            raise NotImplementedError("run_nrmse_test is not implemented for noncollinear runs.")
+        if self.noncollinear:
+            print("WARNING: noncollinear TB files use spin up + spin down orbitals, but tb_input is not updated yet, so COGITOpost cannot read them")
         self.verbose = verbose
         self.plot_orbs = plot_orbs
         self.save_orb_data = save_orb_data
@@ -624,8 +639,9 @@ class COGITO(object):
                     #            "WARNING: it is a very bad idea to set orb_opt to False when the optimization occurs before expand_irred_kgrid()!")
                     #        print(
                     #            "         This is because in expand_irred_kgrid() the orbital overlaps are set by the coefficients.")
-                    self.optimize_band_set(band_opt=True, orb_opt=True,
-                                           orb_orth=orb_orth, en_cut_low=0.0,en_cut_high=3.0,max_spill=0.0)  # doing before expand grid definitely needs orb_opt=True!!!
+                    with self.spinor_basis(): # spin up + down orbitals if noncollinear
+                        self.optimize_band_set(band_opt=True, orb_opt=True,
+                                               orb_orth=orb_orth, en_cut_low=0.0,en_cut_high=3.0,max_spill=0.0)  # doing before expand grid definitely needs orb_opt=True!!!
 
                     wan_orbs, prim_wangrid = self.make_irred_wannier(prec=prec)
                     time2 = time.time()
@@ -700,7 +716,8 @@ class COGITO(object):
             if not orb_opt:
                 print("WARNING: it is a very bad idea to set orb_opt to False when the optimization occurs before expand_irred_kgrid()!")
                 print("         This is because in expand_irred_kgrid() the orbital overlaps are set by the coefficients.")
-            self.optimize_band_set(band_opt=band_opt, orb_opt=orb_opt, orb_orth=orb_orth) # doing before expand grid definitely needs orb_opt=True!!!
+            with self.spinor_basis(): # spin up + down orbitals if noncollinear
+                self.optimize_band_set(band_opt=band_opt, orb_opt=orb_opt, orb_orth=orb_orth) # doing before expand grid definitely needs orb_opt=True!!!
 
         if run_nrmse_test:
             mod_nrms, mod_nme = self.calculate_nrmse()
@@ -803,8 +820,9 @@ class COGITO(object):
 
 
         # finally generate the kdep hamiltonians and the real dep TB params
-        self.get_hamiltonian()
-        self.get_TBparameter(file_type)
+        with self.spinor_basis(): # spin up + down orbitals if noncollinear
+            self.get_hamiltonian()
+            self.get_TBparameter(file_type)
 
         #if orb_orth:
         #    print("orthogonalizing basis")
@@ -847,8 +865,10 @@ class COGITO(object):
         """
         
         import time
-        
+
         start_time = time.time()
+        if self.noncollinear: # converge_orbs_recip and fit_to_atomic_orb are not spinor aware
+            raise NotImplementedError("test_initialorbs is not implemented for noncollinear runs.")
         self.verbose = verbose
         self.plot_orbs = plot_orbs
         self.save_orb_data = False
@@ -1532,6 +1552,39 @@ class COGITO(object):
             print("excited orb info:",alex_orbsphkey,alex_orbtype)
 
         print("got POT info")
+
+    def get_spinor_WFcoeffs(self, kpt):
+        """
+        Returns the DFT plane wave coefficients at kpt split by spinor component.
+        For noncollinear runs recip_WFcoeffs[kpt] is stored as [band, up gpoints + down gpoints].
+
+        Args:
+            kpt (int): The kpoint index.
+
+        Returns:
+            array: [band, spinor, gpoint], where spinor has length 1 for collinear runs.
+        """
+        coeffs = self.recip_WFcoeffs[kpt]
+        return coeffs.reshape(len(coeffs), self.nspinor, len(self.gpoints[kpt]))
+
+    @contextmanager
+    def spinor_basis(self):
+        """
+        For noncollinear runs, temporarily switch num_orbs and orbpos to the spinor basis
+        (all spatial orbitals with spin up, then all with spin down) for the steps that only
+        use the orbital index as a matrix index (band optimization, hamiltonian, TB parameters).
+        Does nothing for collinear runs.
+        """
+        if not self.noncollinear:
+            yield
+            return
+        spatial = (self.num_orbs, self.orbpos)
+        self.num_orbs = 2*spatial[0]
+        self.orbpos = np.concatenate([spatial[1], spatial[1]])
+        try:
+            yield
+        finally:
+            self.num_orbs, self.orbpos = spatial
 
     def get_local_environment(self):
         """
@@ -4929,7 +4982,7 @@ class COGITO(object):
             max_bandavg = self.max_band
         self.max_band = max_bandavg
         #print("maxband",max_bandavg)
-        self.mnkcoefficients = np.zeros((num_kpts,max_bandavg,self.num_orbs), dtype=np.complex128) #kpt, band,orb
+        self.mnkcoefficients = np.zeros((num_kpts,max_bandavg,self.nspinor*self.num_orbs), dtype=np.complex128) #kpt, band,orb (spin up then down orbs if noncollinear)
         #print("coeff shape:",self.mnkcoefficients.shape)
 
         #original test
@@ -5078,7 +5131,27 @@ class COGITO(object):
         DFT_wavefunc = np.array(self.recip_WFcoeffs[kpt])  # [band,gpoint]
         adjusted_orbs = self.get_kdep_reciporbs(kpt)
         ae_overlap = self.Sij[kpt]
-        coeff = self.get_aecoefficients(adjusted_orbs, DFT_wavefunc, ae_overlap, kpt, recip=True)
+        if self.noncollinear and self.magnetic_atoms is not None and self.magnetic_atoms.any(): # option B, needs set_spin_frames
+            spinor_WF = self.get_spinor_WFcoeffs(kpt)
+            num_orbs = len(adjusted_orbs)
+            frames = self.spin_frames[self.orbatomnum] # [orb, spin component, majority/minority]
+            spin_orbs = [self.get_kdep_reciporbs(kpt, spin=spin) for spin in range(2)]
+            wf_overlap = []
+            for spin in range(2):
+                comp_overlap = [self.get_aecoefficients(spin_orbs[spin], spinor_WF[:, comp], np.eye(num_orbs), kpt, recip=True).T
+                                for comp in range(2)] # [orb, band]
+                wf_overlap.append(np.conj(frames[:, 0, spin])[:, None]*comp_overlap[0] + np.conj(frames[:, 1, spin])[:, None]*comp_overlap[1])
+            coeff = (np.linalg.inv(ae_overlap) @ np.concatenate(wf_overlap)).T # [band, majority orbs + minority orbs]
+            adjusted_orbs = np.concatenate([np.concatenate([frames[:, 0, spin, None]*spin_orbs[spin], frames[:, 1, spin, None]*spin_orbs[spin]], axis=1)
+                                            for spin in range(2)]) # stacked spinor orbitals for the nrms
+        elif self.noncollinear: # spin pure orbitals: spin up orbs only see the spin up component, same for down
+            spinor_WF = self.get_spinor_WFcoeffs(kpt)
+            coeff = np.concatenate([self.get_aecoefficients(adjusted_orbs, spinor_WF[:, spin], self.Sij_spatial[kpt], kpt, recip=True)
+                                    for spin in range(2)], axis=1) # [band, up orbs + down orbs]
+            zeros = np.zeros(adjusted_orbs.shape, dtype=adjusted_orbs.dtype)
+            adjusted_orbs = np.block([[adjusted_orbs, zeros], [zeros, adjusted_orbs]]) # stacked spinor orbitals for the nrms
+        else:
+            coeff = self.get_aecoefficients(adjusted_orbs, DFT_wavefunc, ae_overlap, kpt, recip=True)
 
         inv_orth_coeff = np.matmul(np.conj(coeff), ae_overlap).T  # np.linalg.inv(orth_coeff) #np.conj(orth_coeff.T)
         orb_mixing = np.matmul(coeff.T, inv_orth_coeff.T)
@@ -5100,7 +5173,7 @@ class COGITO(object):
             for band in range(self.max_band):
                 trueWF = DFT_wavefunc[band]
                 orb_coeff = np.zeros(trueWF.shape, dtype=np.complex128)
-                for temporb in range(self.num_orbs):
+                for temporb in range(len(adjusted_orbs)): # num_orbs, or 2*num_orbs if noncollinear
                     orbWF = adjusted_orbs[temporb]  # orth_orbs
                     orb_coeff += orbWF * coeff[band][temporb]
                 orth_orb_wfs[band] = orb_coeff
@@ -5989,8 +6062,9 @@ class COGITO(object):
         new_spill = np.zeros((num_reduc,len(old_spill[0])))
         new_max_spill = np.zeros(num_reduc)
         new_mixing = np.zeros(num_reduc)
-        all_Aij = np.zeros((num_reduc, self.num_orbs, self.num_orbs), dtype=np.complex128)
-        all_Sij = np.zeros((num_reduc, self.num_orbs, self.num_orbs), dtype=np.complex128)
+        num_basis = self.nspinor*self.num_orbs # spin up + down orbitals if noncollinear
+        all_Aij = np.zeros((num_reduc, num_basis, num_basis), dtype=np.complex128)
+        all_Sij = np.zeros((num_reduc, num_basis, num_basis), dtype=np.complex128)
         old_Aij = self.Aij
         old_Sij = self.Sij
         
