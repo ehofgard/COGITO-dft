@@ -1585,7 +1585,52 @@ class COGITO(object):
             yield
         finally:
             self.num_orbs, self.orbpos = spatial
+    
+    def make_spinor_overlaps(self):
+        """
+        Expands the spatial orbital overlaps to the spinor basis. 
+        Spin up and down orbitals share the same spatial basis. In the spinor basis, the overlap matrix is block diagonal with the spatial overlaps repeated for each spin.
+        Keeps the spatial overlaps in Sij_spatial.
+        """
+        num_orbs = self.num_orbs
+        self.Sij_spatial = self.Sij
+        if self.magnetic_atoms is None or not self.magnetic_atoms.any(): # option A: spin frames are identity and both spins share the spatial orbitals
+            new_mats = []
+            for mat in [self.Sij, self.Aij, self.Sij_pseudo]:
+                spin_mat = np.zeros((len(mat), 2*num_orbs, 2*num_orbs), dtype=mat.dtype)
+                spin_mat[:, :num_orbs, :num_orbs] = mat
+                spin_mat[:, num_orbs:, num_orbs:] = mat
+                new_mats.append(spin_mat)
+            self.Sij, self.Aij, self.Sij_pseudo = new_mats
+            return
+    
+        # option B: S[(a,s),(b,t)] = <phi_as|phi_bt> * X_a[:,s]^dag X_b[:,t], with majority/minority radial functions and spin frames X
+        frames = self.spin_frames[self.orbatomnum] # [orb, spin component, majority/minority]
+        spinors = np.concatenate([frames[:, :, 0], frames[:, :, 1]], axis=0) # spin part of each basis orbital [2*orb, component]
+        spin_overlap = np.conj(spinors) @ spinors.T
+        self.Sij = np.zeros((self.num_kpts, 2*num_orbs, 2*num_orbs), dtype=np.complex128)
+        self.Aij = np.zeros((self.num_kpts, 2*num_orbs, 2*num_orbs), dtype=np.complex128)
+        self.Sij_pseudo = np.zeros((self.num_kpts, 2*num_orbs, 2*num_orbs), dtype=np.complex128)
+        for kpt in range(self.num_kpts):
+            orbs = np.concatenate([self.get_kdep_reciporbs(kpt, spin=spin) for spin in range(2)]) # [majority + minority orbs, gpoint]
+            spatial = self.get_aecoefficients(orbs, orbs, np.eye(2*num_orbs), kpt, recip=True).T # all-electron <phi_mu|phi_nu>
+            self.Sij[kpt] = spatial * spin_overlap
+            self.Sij[kpt] = (self.Sij[kpt] + np.conj(self.Sij[kpt]).T)/2 # ensure Hermitian before sqrtm, as for the spatial overlaps
+            self.Sij_pseudo[kpt] = self.get_overlap_matrix(orbs, orbs, secondisarray=True, recip=True) * spin_overlap
+            self.Aij[kpt] = np.linalg.inv(np.array(linalg.sqrtm(self.Sij[kpt]), dtype=np.complex128))
 
+    def get_saxis_rotation(self):
+        """
+        Rotation from the spinor frame to cartesian coordinates, R_S = Rz(alpha) Ry(beta) with alpha and beta the
+        azimuthal and polar angles of SAXIS (identity for the default SAXIS = z). A spinor-frame vector m is R_S m in cartesian.
+        """
+        saxis = self.saxis / np.linalg.norm(self.saxis)
+        beta = np.arccos(np.clip(saxis[2], -1, 1))
+        alpha = np.arctan2(saxis[1], saxis[0])
+        rot_z = np.array([[np.cos(alpha), -np.sin(alpha), 0], [np.sin(alpha), np.cos(alpha), 0], [0, 0, 1]])
+        rot_y = np.array([[np.cos(beta), 0, np.sin(beta)], [0, 1, 0], [-np.sin(beta), 0, np.cos(beta)]])
+        return rot_z @ rot_y
+    
     def get_local_environment(self):
         """
         This function gets the local environments of each atom in terms of local atom theta, phi, and radius.
@@ -7055,6 +7100,8 @@ class COGITO(object):
                 self.Aij[kpt] = kdep_Aij #np.around(kdep_Aij,decimals=6)
             
             print("\n")
+            if self.noncollinear:
+                self.make_spinor_overlaps()
             #print("Sij:",self.Sij)
             #print("Aij:",self.Aij)
 
@@ -7366,7 +7413,11 @@ class COGITO(object):
         )  # [gpoint, orb]
 
         cur_sum = band_coeff.T @ DFT_wavefunc  # [orb, gpoint]
-        
+
+        if self.noncollinear: # [up+down orbs, up+down gpoints] -> spatial orbs: average up orb/up part and down orb/down part
+            num_spatial = len(cur_sum)//2
+            num_gpnts = len(gvecs)
+            cur_sum = (cur_sum[:num_spatial, :num_gpnts] + cur_sum[num_spatial:, num_gpnts:])/2 
         # Assumes float64 coordinates and complex128 orbital arrays.
         num_orbs, gpoint = cur_sum.shape
         real_point = prim_wangrid.shape[1]
